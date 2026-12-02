@@ -395,6 +395,81 @@ test('replyFromTree collects images from every new assistant turn, not just the 
   assert.deepEqual(r.images.map((i) => i.asset_pointer), ['file-service://file-ONE', 'file-service://file-TWO']);
 });
 
+function toolImageMsg(text, assetPointer, createTime, extra = {}) {
+  const parts = [];
+  if (text) parts.push(text);
+  if (assetPointer) parts.push({ content_type: 'image_asset_pointer', asset_pointer: assetPointer, width: 1024, height: 1024 });
+  return {
+    author: { role: 'tool' },
+    create_time: createTime,
+    content: { content_type: 'multimodal_text', parts },
+    metadata: { model_slug: 'gpt-image-1' },
+    recipient: 'all',
+    status: 'finished_successfully',
+    ...extra,
+  };
+}
+
+test('replyFromTree surfaces generated images placed on a tool turn before a text assistant reply', () => {
+  const u1 = userMsg('u1', 'draw a monkey on a horse', 1).message;
+  const t1 = toolImageMsg('Model caption: monkey on horse', 'sediment://file_GEN1', 2);
+  const a1 = { ...assistantMsg('a1', 'Here you go!', 3).message, status: 'finished_successfully', end_turn: true };
+  const r = replyFromTree(treeOf([{ id: 'u1', message: u1 }, { id: 't1', message: t1 }, { id: 'a1', message: a1 }]), 0);
+  assert.equal(r.done, true);
+  assert.equal(r.reply, 'Here you go!');
+  assert.deepEqual(r.images.map((i) => i.asset_pointer), ['sediment://file_GEN1']);
+});
+
+test('replyFromTree finishes on an image-only turn ending on a finished tool node', () => {
+  const u1 = userMsg('u1', 'Generate an image of a monkey riding a horse.', 1).message;
+  const t1 = toolImageMsg('Model caption: monkey on a horse', 'sediment://file_MONKEY', 2);
+  const t2 = {
+    author: { role: 'tool' },
+    create_time: 3,
+    content: { content_type: 'text', parts: ['Generated images from the last `image_gen.text2im` call were saved at: /mnt/data/monkey.png'] },
+    recipient: 'all',
+    status: 'finished_successfully',
+  };
+  const r = replyFromTree(treeOf([{ id: 'u1', message: u1 }, { id: 't1', message: t1 }, { id: 't2', message: t2 }]), 0, { expected: 'Generate an image of a monkey riding a horse.' });
+  assert.equal(r.done, true);
+  assert.match(r.reply, /Model caption: monkey on a horse/);
+  assert.match(r.reply, /image_gen\.text2im/);
+  assert.deepEqual(r.images.map((i) => i.asset_pointer), ['sediment://file_MONKEY']);
+  assert.equal(r.end_turn, false);
+});
+
+test('replyFromTree finishes on an image-only turn closed by an empty assistant node', () => {
+  const u1 = userMsg('u1', 'draw a horse', 1).message;
+  const t1 = toolImageMsg('Model caption: horse', 'sediment://file_HORSE', 2);
+  const emptyAssistant = {
+    author: { role: 'assistant' },
+    create_time: 3,
+    content: { content_type: 'text', parts: [''] },
+    recipient: 'all',
+    status: 'finished_successfully',
+    end_turn: true,
+  };
+  const r = replyFromTree(treeOf([{ id: 'u1', message: u1 }, { id: 't1', message: t1 }, { id: 'a1', message: emptyAssistant }]), 0);
+  assert.equal(r.done, true);
+  assert.equal(r.end_turn, true);
+  assert.equal(r.reply, 'Model caption: horse');
+  assert.deepEqual(r.images.map((i) => i.asset_pointer), ['sediment://file_HORSE']);
+});
+
+test('replyFromTree still waits on a finished non-image tool turn before the assistant replies', () => {
+  const u1 = userMsg('u1', 'search the web for X', 1).message;
+  const t1 = {
+    author: { role: 'tool' },
+    create_time: 2,
+    content: { content_type: 'text', parts: ['search results...'] },
+    recipient: 'all',
+    status: 'finished_successfully',
+  };
+  const r = replyFromTree(treeOf([{ id: 'u1', message: u1 }, { id: 't1', message: t1 }]), 0);
+  assert.equal(r.done, false);
+  assert.equal(r.role, 'tool');
+});
+
 test('resolveFileDownloadUrl exchanges an asset pointer for a signed download URL', async () => {
   const fetchImpl = async (url, opts) => {
     if (url === '/api/auth/session') return { ok: true, json: async () => ({ accessToken: 'tok-1' }) };

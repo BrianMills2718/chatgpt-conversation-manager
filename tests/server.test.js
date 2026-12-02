@@ -312,6 +312,39 @@ test('ask_chatgpt carries resolved images through from the extension reply', asy
   }
 });
 
+test('ask_chatgpt waits for image stability when an image-only reply has no end_turn', async () => {
+  let polls = 0;
+  const idle = fakeTab('idle-tab-image-confirm-0001', {
+    agent: true,
+    onCommand: async (msg, state, reply) => {
+      if (msg.action === 'navigate_home') { reply({ ok: true, navigated: true }); return; }
+      if (msg.action === 'send_prompt') { state.thread = 'img-thread-2'; return reply({ ok: true, thread_id: 'img-thread-2', dom_before: 0, messages_before: 0 }); }
+      if (msg.action === 'get_reply') {
+        polls++;
+        if (polls === 1) {
+          return reply({
+            ok: true, done: true, end_turn: false, source: 'api', reply: '', thread_id: 'img-thread-2',
+            images: [{ data: 'cHJldmlldw==', mimeType: 'image/png', name: null }],
+          });
+        }
+        return reply({
+          ok: true, done: true, end_turn: false, source: 'api', reply: '', thread_id: 'img-thread-2',
+          images: [{ data: 'ZmluYWwtaW1hZ2UtYnl0ZXM=', mimeType: 'image/png', name: null }],
+        });
+      }
+      reply({ ok: false, error: `unexpected ${msg.action}` });
+    },
+  });
+  await idle.open();
+  try {
+    const r = await askChatgpt({ text: 'draw a horse', timeout_seconds: 10, pollMs: 20 });
+    assert.equal(polls, 3);
+    assert.deepEqual(r.images, [{ data: 'ZmluYWwtaW1hZ2UtYnl0ZXM=', mimeType: 'image/png', name: null }]);
+  } finally {
+    idle.ws.close();
+  }
+});
+
 test('ask_chatgpt leaves images undefined for an ordinary text-only reply', async () => {
   const idle = fakeTab('idle-tab-noimg-0001', {
     agent: true,

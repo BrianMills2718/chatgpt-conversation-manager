@@ -216,7 +216,7 @@ export function replyFromTree(data, beforeCount, { expected = null } = {}) {
   const message = node?.message;
   const role = message?.author?.role || null;
   const status = message?.status || null;
-  const finished = role === "assistant" && (status === "finished_successfully" || message?.end_turn === true);
+  const finishedNode = status === "finished_successfully" || message?.end_turn === true;
   const messages = linearizeMapping(data);
   const want = normText(expected);
   let added;
@@ -252,14 +252,29 @@ export function replyFromTree(data, beforeCount, { expected = null } = {}) {
     }
   }
   const replies = added.filter((m) => m.role === "assistant");
-  if (!finished || replies.length === 0) {
+  const toolTurns = added.filter((m) => m.role === "tool");
+  // Image-generation calls (`image_gen.text2im`) put generated images on `tool`
+  // turns and often finish either with an empty assistant node (skipped by
+  // linearizeMapping) or directly on the final `tool` node with no trailing
+  // assistant text. Keep non-image tool turns (search, code) waiting for the
+  // assistant reply, but accept finished image-bearing turns.
+  const images = added
+    .filter((m) => m.role === "assistant" || m.role === "tool")
+    .flatMap((m) => (m.attachments || []).filter(isImageAttachment));
+  const finishedAssistant = role === "assistant" && finishedNode && (replies.length > 0 || images.length > 0);
+  const finishedImageTool = role === "tool" && finishedNode && images.length > 0;
+  if (!finishedAssistant && !finishedImageTool) {
     return { done: false, role, status, message_count: messages.length };
   }
-  const images = replies.flatMap((m) => (m.attachments || []).filter(isImageAttachment));
+  const replyText = replies.length
+    ? replies.map((m) => m.text).join("\n\n")
+    : toolTurns.map((m) => m.text).filter(Boolean).join("\n\n");
+  const lastTurn = replies.length ? replies[replies.length - 1] : toolTurns[toolTurns.length - 1];
   // ChatGPT stored (and so the model read) an escaped copy of the prompt.
   const escaped = want && ourTurn && normText(ourTurn.text) !== want ? true : undefined;
-  return { done: true, reply: replies.map((m) => m.text).join("\n\n"), message_count: messages.length,
-           model: replies[replies.length - 1].model || null, end_turn: message?.end_turn === true,
+  return { done: true, reply: replyText, message_count: messages.length,
+           model: lastTurn?.model || message?.metadata?.model_slug || null,
+           end_turn: message?.end_turn === true,
            images: images.length ? images : undefined, prompt_escaped: escaped };
 }
 

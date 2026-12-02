@@ -1510,7 +1510,7 @@ async function askChatgpt({ text, thread_id = null, thread_title = null, timeout
       const deadline = monoNow() + timeout_seconds * 1000;
       const sentAtMs = monoNow();
       const retryClickAfterMs = [...RETRY_CLICK_AFTER_MS];
-      let previousDoneText = null;
+      let previousDoneKey = null;
       // A finished reply needs two agreeing reads to rule out a mid-stream
       // pause or an intermediate message -- unless ChatGPT's own conversation
       // tree marks it end_turn, which is the backend saying the turn is over.
@@ -1558,12 +1558,16 @@ async function askChatgpt({ text, thread_id = null, thread_title = null, timeout
           // learns nothing either; treating those as "not done" meant two
           // consecutive done polls never happened and every ask waited out
           // its full timeout with the answer in hand (2026-09-26/27).
-          if (!pollLearnedNothing(last)) { previousDoneText = null; confirmUntil = 0; }
+          if (!pollLearnedNothing(last)) { previousDoneKey = null; confirmUntil = 0; }
           continue;
         }
+        const imageSig = Array.isArray(last.images)
+          ? last.images.map((i) => `${i.mimeType || ''}:${(i.data || '').length}`).join(',')
+          : '';
+        const doneKey = `${last.reply}\0${imageSig}`;
         const authoritative = last.source === "api" && last.end_turn === true;
-        if (!authoritative && last.reply !== previousDoneText) {
-          previousDoneText = last.reply;
+        if (!authoritative && doneKey !== previousDoneKey) {
+          previousDoneKey = doneKey;
           confirmUntil = monoNow() + confirmGraceMs;
           continue;
         }
