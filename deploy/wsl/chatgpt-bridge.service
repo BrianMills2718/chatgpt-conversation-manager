@@ -1,0 +1,19 @@
+# Install: cp deploy/wsl/chatgpt-bridge.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now chatgpt-bridge
+# Lives here, not in remote-mcp: a link into remote-mcp dangled when that repo was offloaded and stopped the daily sync (2026-11-28 to 2026-12-02).
+# Daily-sync drop-in: ~/.config/systemd/user/chatgpt-bridge.service.d/90-throttle-safe.conf (SYNC_INTERVAL_MINUTES=1440).
+[Unit]
+Description=ChatGPT browser bridge MCP server
+
+[Service]
+Type=simple
+WorkingDirectory=%h/code2/chatgpt-conversation-manager-v0.2
+# fresh_tab (ask_chatgpt) shells out to cmd.exe to open a new Windows Chrome
+# tab; a bare systemd --user unit does not inherit the interactive shell's
+# WSL interop PATH entries, so that shell-out silently fails without this.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin:/mnt/c/windows/system32:/mnt/c/windows:/mnt/c/windows/System32/Wbem
+ExecStart=/usr/bin/bash -c '. "$HOME/.nvm/nvm.sh"; exec node --env-file=.env server/index.js'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

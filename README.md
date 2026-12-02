@@ -302,6 +302,8 @@ You need Node.js 22 or newer (the test suite does not exit on Node 20), Google C
 
 ### Keeping the broker running
 
+The WSL unit is `deploy/wsl/chatgpt-bridge.service` (copy it to `~/.config/systemd/user/`; do not link it from another repository, which broke the daily sync once). Daily sync is the drop-in `chatgpt-bridge.service.d/90-throttle-safe.conf` (`SYNC_INTERVAL_MINUTES=1440`).
+
 **The supported way is `npm start` in a terminal you leave open.** Nothing restarts it for you: start it again after a reboot. `scripts/run-server.sh` does the same, adds a log file, and skips starting when a broker already answers on the port.
 
 **Only one thing may start the broker.** If you want it started automatically, pick exactly one starter:
