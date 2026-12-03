@@ -386,3 +386,30 @@ test('a thread_snapshot is stamped with the account of the tab that pushed it', 
   const rawJson = JSON.parse(fs.readFileSync(path.join(dir, 'raw', 'chats', `${threadId}.json`), 'utf8'));
   assert.equal(rawJson.capture_account, email);
 });
+
+test('download_chatgpt_file saves each file under a safe name, previews text, and reports a refused file with every endpoint answer', async () => {
+  const md = Buffer.from(Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join('\n')).toString('base64');
+  const handlers = { download_files: (m) => ({
+    thread_id: m.thread_id, title: 'Doc chat', account: { email: 'files@example.com' },
+    refs: [{ kind: 'sandbox', sandbox_path: '/mnt/data/Draft.md', name: 'Draft.md', message_ids: ['a1'] }],
+    files: [
+      { kind: 'sandbox', sandbox_path: '/mnt/data/Draft.md', name: '../../escape/Draft.md', data: md, mimeType: 'text/markdown', attempts: [] },
+      { kind: 'library', file_id: 'libfile_x', name: 'Gone.docx', error: 'every endpoint refused this file; see attempts',
+        attempts: [{ endpoint: '/backend-api/files/libfile_x/download', query: '', status: 404, body: { detail: 'not found' } }] },
+    ] }) };
+  const t = await tab('ffffffff-files', 'files@example.com', { handlers });
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-files-'));
+  await assert.rejects(() => mod.downloadChatgptFile({ thread: 'conv-files', account: 'files@example.com' }), /exactly one of/);
+  const r = await mod.downloadChatgptFile({ thread: 'https://chatgpt.com/c/conv-files', all: true, account: 'files@example.com', dest_dir: dest });
+  assert.deepEqual(t.received.at(-1).want, { all: true });
+  assert.equal(r.files[0].path, path.join(dest, 'Draft.md'));
+  assert.equal(r.files[0].size, Buffer.from(md, 'base64').length);
+  assert.equal(r.files[0].data, undefined);
+  assert.equal(r.files[0].preview.split('\n').length, 20);
+  assert.equal(r.files[1].path, null);
+  const text = mod.formatFileDownload(r, false);
+  assert.match(text, /saved .*Draft\.md \(\d+ bytes, text\/markdown\)/);
+  assert.match(text, /FAILED Gone\.docx .*\n {2}\/backend-api\/files\/libfile_x\/download -> 404 \{"detail":"not found"\}/);
+  await mod.downloadChatgptFile({ thread: 'conv-files', file_id: 'https://chatgpt.com/library?file_id=libfile_y_1&account_id=personal', account: 'files@example.com', dest_dir: dest });
+  assert.deepEqual(t.received.at(-1).want, { file_id: 'libfile_y_1' });
+});
