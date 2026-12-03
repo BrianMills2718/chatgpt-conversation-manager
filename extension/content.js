@@ -11,7 +11,7 @@ const { sendEvidence, sendEvidenceFromCounts, samePrompt, verbatimMismatch } = a
 const { waitFor: waitForLib } = await import(chrome.runtime.getURL("lib/wait-for.js"));
 const { pingBackground } = await import(chrome.runtime.getURL("lib/background-ping.js"));
 const { apiRequestObservationFromResource, apiRequestObservationForSend } = await import(chrome.runtime.getURL("lib/api-request-observation.js"));
-const { captureViaApi, captureWithRecovery, AdaptivePacer, listAllConversations, listConversationsPage, selectChangedConversations, parseRemoteTime, getAccessToken, getConversationProjectId, fetchConversationTree, linearizeMapping, replyFromTree, resolveFileDownloadUrl, getSessionIdentity, imagesInMessages, listProjectChats, listProjectConversations, nextReplyCheckGapMs, REPLY_CHECK_MIN_GAP_MS, fatalArchiveErrorDetails } = await import(chrome.runtime.getURL("lib/api-capture.js"));
+const { captureViaApi, captureWithRecovery, AdaptivePacer, listAllConversations, listConversationsPage, selectChangedConversations, parseRemoteTime, getAccessToken, getConversationProjectId, fetchConversationTree, linearizeMapping, replyFromTree, resolveFileDownloadUrl, getSessionIdentity, imagesInMessages, fileRefsInTree, listProjectChats, listProjectConversations, nextReplyCheckGapMs, REPLY_CHECK_MIN_GAP_MS, fatalArchiveErrorDetails } = await import(chrome.runtime.getURL("lib/api-capture.js"));
 
 const DEFAULTS = {
   brokerUrl: "ws://localhost:8787/extension",
@@ -743,7 +743,7 @@ async function moveToProjectViaVisibleUi(projectName, targetThreadId) {
 // that may cover hundreds of conversations).
 
 let bulkArchiving = false;
-const CAPABILITIES = { incremental_archive: true, rate_limit_recovery: true, adaptive_pacing: true, ask: true, agent_tab: true, list_chats: true };
+const CAPABILITIES = { incremental_archive: true, rate_limit_recovery: true, adaptive_pacing: true, ask: true, agent_tab: true, list_chats: true, download_files: true };
 
 // A tab keeps one token across full-page navigations (sessionStorage is per tab
 // and per origin), so the broker can address THIS tab again after it navigates
@@ -1122,6 +1122,130 @@ async function fetchImageAsDataParts(url) {
   return { data: btoa(binary), mimeType };
 }
 
+// download_files -----------------------------------------------------------------
+// Fetches files a conversation points at (sandbox:/mnt/data links, Library
+// links, file ids in message metadata) as bytes, using the same same-origin
+// endpoints ChatGPT's own page calls, with this tab's session. Each target
+// records every endpoint tried and what it answered (signed URLs removed), so
+// an expired file is reported exactly rather than as a bare failure. The
+// access token and signed download URLs never leave this page.
+const FILE_MAX_BYTES = 25 * 1024 * 1024;
+const FILE_MIME_BY_EXT = { docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation", pdf: "application/pdf", md: "text/markdown", txt: "text/plain", csv: "text/csv", json: "application/json", html: "text/html", zip: "application/zip", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg" };
+function bytesToBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+function mimeFor(name, served) {
+  const ext = String(name || "").split(".").pop().toLowerCase();
+  if (served && !/octet-stream|binary/i.test(served)) return served.split(";")[0].trim();
+  return FILE_MIME_BY_EXT[ext] || served || "application/octet-stream";
+}
+function redactBody(body) {
+  if (!body || typeof body !== "object") return body;
+  const out = {};
+  for (const [k, v] of Object.entries(body)) out[k] = /url|sig|token/i.test(k) && typeof v === "string" ? "[present, not shown]" : v;
+  const s = JSON.stringify(out);
+  return s.length > 400 ? `${s.slice(0, 400)}...` : out;
+}
+function fileCandidateEndpoints(threadId, t) {
+  const cid = encodeURIComponent(threadId);
+  if (t.kind === "sandbox") {
+    const ids = [...new Set([...(t.message_ids || []).slice().reverse(), ...(t.parent_ids || []).slice().reverse()])].slice(0, 4);
+    return ids.map((mid) => `/backend-api/conversation/${cid}/interpreter/download?message_id=${encodeURIComponent(mid)}&sandbox_path=${encodeURIComponent(t.sandbox_path)}`);
+  }
+  const id = encodeURIComponent(t.file_id);
+  return [`/backend-api/files/download/${id}?conversation_id=${cid}&inline=false`, `/backend-api/files/${id}/download`];
+}
+async function fetchFileBytes(url, token) {
+  const sameOrigin = url.startsWith("/") || new URL(url).origin === location.origin;
+  const res = await fetch(url, sameOrigin ? { credentials: "same-origin", headers: token ? { Authorization: `Bearer ${token}` } : {} } : {});
+  if (!res.ok) throw new Error(`file bytes fetch failed: HTTP ${res.status}`);
+  const declared = Number(res.headers.get("content-length") || 0);
+  if (declared > FILE_MAX_BYTES) throw new Error(`file is ${declared} bytes, over the ${FILE_MAX_BYTES}-byte cap`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.length > FILE_MAX_BYTES) throw new Error(`file is ${bytes.length} bytes, over the ${FILE_MAX_BYTES}-byte cap`);
+  return { bytes, served: res.headers.get("content-type") || "" };
+}
+async function downloadOneFile(threadId, t, token) {
+  const attempts = [];
+  const endpoints = fileCandidateEndpoints(threadId, t);
+  if (!endpoints.length) return { ...t, error: "no message id holds this sandbox path, so ChatGPT's download endpoint cannot be asked for it", attempts };
+  for (const endpoint of endpoints) {
+    const attempt = { endpoint: endpoint.split("?")[0], query: endpoint.includes("?") ? endpoint.split("?")[1] : "" };
+    attempts.push(attempt);
+    try {
+      const res = await fetch(endpoint, { credentials: "same-origin", headers: { Accept: "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+      attempt.status = res.status;
+      const type = res.headers.get("content-type") || "";
+      if (res.ok && !type.includes("json")) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.length > FILE_MAX_BYTES) { attempt.result = `over the ${FILE_MAX_BYTES}-byte cap`; continue; }
+        attempt.result = "bytes served directly";
+        return { ...t, data: bytesToBase64(bytes), size: bytes.length, mimeType: mimeFor(t.name, type), attempts };
+      }
+      let body = null;
+      try { body = await res.json(); } catch { body = null; }
+      attempt.body = redactBody(body);
+      const signed = body && (body.download_url || body.url);
+      if (!res.ok || typeof signed !== "string" || (body.status && body.status !== "success")) continue;
+      const name = body.file_name || body.name || t.name;
+      const { bytes, served } = await fetchFileBytes(signed, token);
+      attempt.result = "downloaded";
+      return { ...t, name, data: bytesToBase64(bytes), size: bytes.length, mimeType: mimeFor(name, served), attempts };
+    } catch (err) { attempt.error = err.message; }
+  }
+  return { ...t, error: "every endpoint refused this file; see attempts", attempts };
+}
+// Best-effort hint when every Library endpoint fails: the backend paths the
+// page's own loaded scripts mention for library files and downloads.
+async function discoverFileEndpoints() {
+  const urls = [...new Set([...performance.getEntriesByType("resource").map((e) => e.name), ...[...document.scripts].map((s) => s.src)].filter((u) => /\.js(\?|$)/.test(u || "")))].slice(0, 150);
+  const hits = new Set();
+  for (const u of urls) {
+    if (hits.size >= 40) break;
+    try {
+      const text = await (await fetch(u)).text();
+      for (const m of text.matchAll(/["'`](\/?[A-Za-z0-9_/${}.-]*(?:librar|interpreter\/download|files\/download)[A-Za-z0-9_/${}.?=&-]*)["'`]/gi)) { hits.add(m[1].slice(0, 120)); if (hits.size >= 40) break; }
+    } catch { /* unreadable script: skip */ }
+  }
+  return [...hits];
+}
+async function downloadFiles(msg) {
+  const threadId = String(msg.thread_id || "").trim();
+  if (!threadId) throw new Error("download_files requires thread_id");
+  const want = msg.want || {};
+  const data = await fetchConversationTree(threadId);
+  const refs = fileRefsInTree(data);
+  const base = { thread_id: threadId, title: typeof data.title === "string" ? data.title : null, account: tabIdentity, refs };
+  if (want.list) return { ...base, files: [] };
+  let targets;
+  if (want.all) targets = refs;
+  else if (want.file_id) {
+    targets = refs.filter((r) => r.file_id === want.file_id);
+    if (!targets.length) targets = [{ kind: String(want.file_id).startsWith("libfile_") ? "library" : "file", file_id: String(want.file_id), name: null, message_ids: [], parent_ids: [] }];
+  } else if (want.sandbox_path) {
+    const p = String(want.sandbox_path).replace(/^sandbox:/, "");
+    const leaf = p.split("/").pop();
+    targets = refs.filter((r) => r.kind === "sandbox" && (r.sandbox_path === p || r.name === leaf));
+    if (!targets.length) {
+      // Not linked anywhere we could see: ask with the newest assistant messages.
+      const recent = linearizeMapping(data).filter((m) => m.role === "assistant").slice(-3).map((m) => m.message_id);
+      targets = [{ kind: "sandbox", sandbox_path: p.startsWith("/") ? p : `/mnt/data/${p}`, name: leaf, message_ids: recent, parent_ids: [] }];
+    }
+  } else throw new Error("download_files needs want.list, want.all, want.file_id or want.sandbox_path");
+  const max = Math.min(Math.max(Number(msg.max_files) || 20, 1), 50);
+  const token = await getAccessToken();
+  const files = [];
+  for (const t of targets.slice(0, max)) {
+    if (files.length) await new Promise((r) => setTimeout(r, 1200));
+    files.push(await downloadOneFile(threadId, t, token));
+  }
+  let endpoint_hints;
+  if (files.some((f) => !f.data && f.kind !== "sandbox")) { try { endpoint_hints = await discoverFileEndpoints(); } catch { /* hint only */ } }
+  return { ...base, files, skipped: Math.max(targets.length - max, 0), endpoint_hints };
+}
+
 // replyFromTree only hands back raw asset-pointer metadata (a pure function,
 // no network calls -- see its own comment). This is the async step that turns
 // each pointer into actual bytes. One image failing to resolve must not lose
@@ -1432,6 +1556,7 @@ async function handleCommand(msg) {
     const perProject = Math.min(Math.max(Number(msg.per_project) || 20, 1), 20);
     return { projects: await listProjectChats({ perProject }) };
   }
+  if (msg.action === "download_files") return downloadFiles(msg);
   if (msg.action === "read_conversation") {
     // Reads any conversation this tab's account can see, by id, without
     // navigating or sending anything. Images are resolved to bytes here

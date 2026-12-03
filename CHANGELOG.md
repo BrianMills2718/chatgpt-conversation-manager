@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### download_chatgpt_file: fetch files ChatGPT made (extension 0.9.24)
+
+- New MCP tool `download_chatgpt_file` and extension action `download_files`: saves Library files, `sandbox:/mnt/data` files and non-image file attachments from a conversation to `data/files/<thread>/` (or `dest_dir`), with sizes and a preview for text files. Each failed file lists every endpoint tried and its answer. `fileRefsInTree` (extension/lib/api-capture.js) finds the references in the raw conversation tree.
+
 ### Chat list no longer fails when it includes Project chats
 
 - `list_chatgpt_chats` with a title `query`, and `ask_chatgpt` by `thread_title`, asked ChatGPT's Projects sidebar for 100 chats per project. ChatGPT answers that with HTTP 422, so both failed with "projects sidebar fetch failed: HTTP 422". `listProjectChats` now caps the request at 20 per project for every caller (`PROJECT_SIDEBAR_MAX_PER_PROJECT`), and the broker and extension handlers cap it too. The broker cap takes effect on broker restart; the extension's copy loads at its next reload.

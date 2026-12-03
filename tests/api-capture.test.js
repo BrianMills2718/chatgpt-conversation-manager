@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { looksLikeConversationTree, fetchConversationTree, linearizeMapping, captureViaApi, listConversationsPage, listAllConversations, getConversationProjectId, parseRemoteTime, selectChangedConversations, captureWithRecovery, AdaptivePacer, parseRetryAfter, replyFromTree, resolveFileDownloadUrl, nextReplyCheckGapMs, fatalArchiveErrorDetails } from '../extension/lib/api-capture.js';
+import { looksLikeConversationTree, fetchConversationTree, linearizeMapping, captureViaApi, listConversationsPage, listAllConversations, getConversationProjectId, parseRemoteTime, selectChangedConversations, captureWithRecovery, AdaptivePacer, parseRetryAfter, replyFromTree, resolveFileDownloadUrl, nextReplyCheckGapMs, fatalArchiveErrorDetails, fileRefsInTree } from '../extension/lib/api-capture.js';
 
 test('parseRemoteTime accepts epoch seconds, epoch ms, numeric strings and ISO strings', () => {
   assert.equal(parseRemoteTime(1757900000.5), 1757900000500);
@@ -622,4 +622,28 @@ test('listAllConversations with archived: true asks for the archived-chats list'
   assert.ok(urls.every((u) => u.includes('is_archived=true')));
   await listAllConversations({ fetchImpl, accessToken: null });
   assert.ok(!urls.at(-1).includes('is_archived'));
+});
+
+test('fileRefsInTree finds sandbox links, Library links and non-image file ids anywhere in the tree, deduped with every message id', () => {
+  const tree = {
+    current_node: 'a2',
+    mapping: {
+      root: { id: 'root', parent: null, message: null },
+      u1: { id: 'u1', parent: 'root', message: { author: { role: 'user' }, create_time: 1, content: { parts: ['make a doc'] },
+        metadata: { attachments: [{ id: 'file-upload1', name: 'notes.pdf', mime_type: 'application/pdf' }, { id: 'file-pic1', name: 'photo.png', mime_type: 'image/png' }] } } },
+      t1: { id: 't1', parent: 'u1', message: { author: { role: 'tool' }, create_time: 2, recipient: 'all', content: { parts: ['saved'] }, metadata: {} } },
+      a1: { id: 'a1', parent: 't1', message: { author: { role: 'assistant' }, create_time: 3,
+        content: { parts: ['Here: [**Report_A.docx**](https://chatgpt.com/library?file_id=libfile_abc_f-123_def&account_id=personal) and [md](sandbox:/mnt/data/Report_A.md).'] }, metadata: {} } },
+      a2: { id: 'a2', parent: 'a1', message: { author: { role: 'assistant' }, create_time: 4,
+        content: { parts: ['<button onClick={() => GenUI.openUrl("sandbox:/mnt/data/Report_A.md")}>x</button> again libfile_abc_f-123_def'] }, metadata: {} } },
+    },
+  };
+  const refs = fileRefsInTree(tree);
+  const sandbox = refs.find((r) => r.kind === 'sandbox');
+  assert.deepEqual([sandbox.sandbox_path, sandbox.name, sandbox.message_ids, sandbox.parent_ids], ['/mnt/data/Report_A.md', 'Report_A.md', ['a1', 'a2'], ['t1']]);
+  const lib = refs.find((r) => r.kind === 'library');
+  assert.deepEqual([lib.file_id, lib.name, lib.message_ids], ['libfile_abc_f-123_def', 'Report_A.docx', ['a1', 'a2']]);
+  const files = refs.filter((r) => r.kind === 'file');
+  assert.deepEqual(files.map((f) => [f.file_id, f.name]), [['file-upload1', 'notes.pdf']]);
+  assert.equal(refs.length, 3);
 });

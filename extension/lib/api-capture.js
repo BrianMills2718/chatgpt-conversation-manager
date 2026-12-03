@@ -582,3 +582,65 @@ export function nextReplyCheckGapMs(gapMs, { status = null, retryAfterMs = null 
   const doubled = Math.min(REPLY_CHECK_MAX_GAP_MS, Math.max(REPLY_CHECK_MIN_GAP_MS, Number(gapMs) || 0) * 2);
   return Number.isFinite(retryAfterMs) ? Math.max(doubled, retryAfterMs) : doubled;
 }
+
+// download_chatgpt_file: every file a conversation points at, found in the raw
+// mapping (not linearizeMapping, which drops tool turns and node metadata).
+// Three kinds:
+//   sandbox -- "sandbox:/mnt/data/<name>" links (markdown links and GenUI
+//              buttons); fetched through the conversation's interpreter
+//              download endpoint with the id of a message that holds the link.
+//   library -- "https://chatgpt.com/library?file_id=libfile_..." links to
+//              files ChatGPT saved into the account's Library.
+//   file    -- non-image file ids ChatGPT keeps in message metadata or parts
+//              (attachments, asset pointers), with their names when given.
+// Matching ids and paths by their fixed URL shape is not prose inference.
+// Each ref lists every message id it appears in, oldest first.
+const SANDBOX_REF_RE = /sandbox:(\/mnt\/data\/[^\s"'`<>()[\]\\]+)/g;
+const LIBRARY_LINK_RE = /\[\**([^\]\n*]{1,200}?)\**\]\(https:\/\/chatgpt\.com\/library\?file_id=(libfile_[A-Za-z0-9_-]+)/g;
+const LIBFILE_RE = /libfile_[A-Za-z0-9_-]+/g;
+
+function looksLikeImageName(name) { return /\.(png|jpe?g|gif|webp)$/i.test(String(name || "")); }
+
+export function fileRefsInTree(data) {
+  const mapping = data?.mapping || {};
+  const refs = new Map();
+  const add = (key, ref, node) => {
+    const prev = refs.get(key);
+    if (prev) {
+      if (!prev.message_ids.includes(node.id)) prev.message_ids.push(node.id);
+      if (!prev.name && ref.name) prev.name = ref.name;
+      return;
+    }
+    refs.set(key, { ...ref, message_ids: [node.id], parent_ids: node.parent ? [node.parent] : [] });
+  };
+  const nodes = Object.entries(mapping)
+    .map(([id, n]) => ({ id: n?.id || id, parent: n?.parent || null, message: n?.message }))
+    .filter((n) => n.message)
+    .sort((a, b) => (a.message.create_time || 0) - (b.message.create_time || 0));
+  for (const node of nodes) {
+    const m = node.message;
+    const parts = Array.isArray(m.content?.parts) ? m.content.parts : [];
+    const text = [m.content?.text, ...parts.filter((p) => typeof p === "string")].filter((s) => typeof s === "string").join("\n");
+    const blob = `${text}\n${JSON.stringify(m.metadata || {})}`;
+    for (const match of blob.matchAll(SANDBOX_REF_RE)) {
+      let p = match[1].replace(/[.,;:]+$/, "");
+      try { p = decodeURIComponent(p); } catch { /* keep as written */ }
+      add(`sandbox:${p}`, { kind: "sandbox", sandbox_path: p, name: p.split("/").pop() }, node);
+    }
+    const named = new Map();
+    for (const match of blob.matchAll(LIBRARY_LINK_RE)) named.set(match[2], match[1].trim());
+    for (const match of blob.matchAll(LIBFILE_RE)) {
+      add(`file:${match[0]}`, { kind: "library", file_id: match[0], name: named.get(match[0]) || null }, node);
+    }
+    const objects = [...parts.filter((p) => p && typeof p === "object"), ...(Array.isArray(m.metadata?.attachments) ? m.metadata.attachments : [])];
+    for (const o of objects) {
+      const id = String(o.id || o.file_id || o.asset_pointer || "").replace(/^(file-service|sediment):\/\//, "");
+      const name = o.name || o.file_name || null;
+      const mime = o.mime_type || o.mimeType || null;
+      if (!/^file[-_]/.test(id)) continue;
+      if (o.content_type === "image_asset_pointer" || String(mime || "").startsWith("image/") || looksLikeImageName(name)) continue;
+      add(`file:${id}`, { kind: "file", file_id: id, name, mime_type: mime }, node);
+    }
+  }
+  return [...refs.values()];
+}

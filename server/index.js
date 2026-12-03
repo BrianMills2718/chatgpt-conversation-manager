@@ -91,7 +91,7 @@ const API_REQUEST_ENDPOINT_CLASSES = new Set(['auth_session', 'conversation', 'c
 // actions, not a count of each HTTP request; Resource Timing observations below
 // record physical same-origin API requests separately.
 const PACING_SEQUENCE_ACTIONS = new Set(['navigate_home', 'navigate_to_thread', 'reload_tab']);
-const BACKEND_TOUCHING_ACTIONS = new Set(['send_prompt', 'get_reply', 'retry_send_click', 'list_recent_chats', 'list_project_chats', 'read_conversation', 'capture_current_chat', 'move_to_project', 'rename_current_chat', 'open_agent_tab', ...PACING_SEQUENCE_ACTIONS]);
+const BACKEND_TOUCHING_ACTIONS = new Set(['send_prompt', 'get_reply', 'retry_send_click', 'list_recent_chats', 'list_project_chats', 'read_conversation', 'download_files', 'capture_current_chat', 'move_to_project', 'rename_current_chat', 'open_agent_tab', ...PACING_SEQUENCE_ACTIONS]);
 
 // One pacer per ChatGPT account, not one global pacer, so a rate-limit signal
 // on one account's quota does not throttle every other connected account too
@@ -600,7 +600,7 @@ function broadcastReloadTab() {
 // get_reply polls stay responsive, but the extension receives an account-wide
 // API-check permit so concurrent tabs cannot each spend the same account gap.
 // These actions always reserve the account lane before dispatch.
-const ALWAYS_REAL_ACTIONS = new Set(['send_prompt', 'retry_send_click', 'list_recent_chats', 'list_project_chats', 'read_conversation', 'capture_current_chat', 'move_to_project', 'rename_current_chat', 'open_agent_tab']);
+const ALWAYS_REAL_ACTIONS = new Set(['send_prompt', 'retry_send_click', 'list_recent_chats', 'list_project_chats', 'read_conversation', 'download_files', 'capture_current_chat', 'move_to_project', 'rename_current_chat', 'open_agent_tab']);
 
 // Waits out the account's current pacer gap without recording a request.
 async function waitForPacerGap(account) {
@@ -901,6 +901,80 @@ async function readChatgptChat({ thread, account = null, include_images = true, 
     } catch (err) { errors.push(`${t.key}: ${err.message}`); }
   }
   throw new Error(`Could not read conversation ${threadId} from any connected account (${errors.join(' | ')}).`);
+}
+
+// download_chatgpt_file -----------------------------------------------------------
+// Saves files a conversation points at (sandbox:/mnt/data links, ChatGPT
+// Library links, file ids in message metadata) to disk. The extension fetches
+// the bytes with the tab's own session; signed URLs and tokens stay in the
+// page. File names come from conversation text, so only a safe base name is
+// ever used as a path. Account fallback is the same as read_chatgpt_chat.
+const FILE_DIR = path.join(ARCHIVE_DIR, 'files');
+const PREVIEW_EXT = /\.(md|markdown|txt|csv|tsv|json|html?|xml|ya?ml|py|js|ts|tex|rst)$/i;
+function safeFileName(name, fallback) {
+  const base = path.basename(String(name || '').replace(/\\/g, '/'));
+  const clean = base.replace(/[^A-Za-z0-9._ ()-]/g, '_').replace(/^[.\s]+/, '').slice(0, 150).trim();
+  return clean || fallback;
+}
+function libraryFileId(v) {
+  const s = String(v || '').trim();
+  const m = s.match(/[?&]file_id=([A-Za-z0-9_-]+)/);
+  return m ? m[1] : s;
+}
+async function downloadChatgptFile({ thread, file_id = null, sandbox_path = null, all = false, list = false, account = null, dest_dir = null, max_files = 20 }) {
+  const threadId = threadIdFromInput(thread);
+  if ([file_id, sandbox_path, all, list].filter(Boolean).length !== 1) throw new Error('Pass exactly one of file_id, sandbox_path, all=true or list=true.');
+  if (dest_dir && !path.isAbsolute(dest_dir)) throw new Error('dest_dir must be an absolute path.');
+  const want = list ? { list: true } : all ? { all: true } : file_id ? { file_id: libraryFileId(file_id) } : { sandbox_path: String(sandbox_path).trim() };
+  const command = { action: 'download_files', thread_id: threadId, want, max_files };
+  await ensureExtensionConnected();
+  const targets = account ? [{ key: account, account }] : oneSocketPerAccount().map((t) => ({ key: t.key, tab: t.tab }));
+  if (!targets.length) throw new Error('No browser extension is connected to the broker.');
+  const errors = [];
+  for (const t of targets) {
+    let r;
+    try { r = await dispatchToExtension(command, 300000, t.account ? { single: true, account: t.account } : { tab: t.tab }); }
+    catch (err) { errors.push(`${t.key}: ${err.message}`); continue; }
+    const dir = dest_dir ? path.resolve(dest_dir) : path.join(FILE_DIR, threadId);
+    const used = new Set();
+    const files = (r.files || []).map((f, i) => {
+      const { data, ...meta } = f;
+      if (!data) return { ...meta, path: null };
+      let name = safeFileName(f.name || (f.sandbox_path || '').split('/').pop(), `file-${i + 1}`);
+      if (used.has(name)) name = `${i + 1}-${name}`;
+      used.add(name);
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, name);
+      const bytes = Buffer.from(data, 'base64');
+      fs.writeFileSync(file, bytes);
+      const out = { ...meta, name, path: path.resolve(file), size: bytes.length };
+      if (PREVIEW_EXT.test(name) || /^text\//.test(f.mimeType || '')) out.preview = bytes.toString('utf8').split('\n').slice(0, 20).join('\n').slice(0, 2000);
+      return out;
+    });
+    return { thread_id: threadId, title: r.title || null, account: accountKey(r.account) || t.key, refs: r.refs || [], files, skipped: r.skipped || 0, endpoint_hints: r.endpoint_hints || null };
+  }
+  throw new Error(`Could not read conversation ${threadId} from any connected account (${errors.join(' | ')}).`);
+}
+
+function formatFileDownload(r, listOnly) {
+  const lines = [`# Files in ${r.title || 'Untitled'}`, `conversation ${r.thread_id} · account ${r.account || 'unknown'} · ${r.refs.length} file reference(s) found`, ''];
+  const label = (f) => f.sandbox_path ? `sandbox:${f.sandbox_path}` : f.file_id;
+  if (listOnly) {
+    for (const f of r.refs) lines.push(`- ${f.name || '(no name)'} [${f.kind}] ${label(f)} (in ${f.message_ids.length} message(s))`);
+    return lines.join('\n');
+  }
+  for (const f of r.files) {
+    if (f.path) {
+      lines.push(`saved ${f.path} (${f.size} bytes, ${f.mimeType || 'unknown type'}) from ${label(f)}`);
+      if (f.preview) lines.push('--- preview ---', f.preview, '---');
+    } else {
+      lines.push(`FAILED ${f.name || '(no name)'} from ${label(f)}: ${f.error || 'no data'}`);
+      for (const a of f.attempts || []) lines.push(`  ${a.endpoint}${a.query ? `?${a.query}` : ''} -> ${a.status ?? 'no response'}${a.body !== undefined ? ` ${JSON.stringify(a.body)}` : ''}${a.error ? ` (${a.error})` : ''}`);
+    }
+  }
+  if (r.skipped) lines.push(`${r.skipped} more file(s) not attempted (max_files).`);
+  if (r.endpoint_hints?.length) lines.push('', 'Backend paths the ChatGPT page scripts mention (for diagnosing a failed library file):', ...r.endpoint_hints.map((h) => `  ${h}`));
+  return lines.join('\n');
 }
 
 function formatChatTranscript(r) {
@@ -1875,6 +1949,22 @@ function createMcpServer() {
     } catch (err) { return { isError: true, content: [{ type: 'text', text: `read_chatgpt_chat failed: ${err.message}` }] }; }
   });
 
+  mcp.tool('download_chatgpt_file', 'Download files a ChatGPT conversation produced or links to (Word, Markdown, PDF, spreadsheets...) to local disk, WITHOUT sending anything into the chat. Pass the conversation id or chatgpt.com link as thread, and exactly one of: file_id (a libfile_... or file-... id, or a whole chatgpt.com/library?file_id=... link), sandbox_path (a sandbox:/mnt/data/... link or path), all=true (every file the conversation references), or list=true (only list the references). Files are saved under data/files/<thread>/ unless dest_dir (absolute) is given; the result names each saved path and size, with a 20-line preview for text files. A file ChatGPT no longer serves (an expired code sandbox) is reported with what each endpoint answered. Omit account to try every connected account.', {
+    thread: z.string().min(1),
+    file_id: z.string().min(1).optional(),
+    sandbox_path: z.string().min(1).optional(),
+    all: z.boolean().optional(),
+    list: z.boolean().optional(),
+    account: z.string().min(1).optional(),
+    dest_dir: z.string().min(1).optional(),
+    max_files: z.number().int().min(1).max(50).optional(),
+  }, async ({ thread, file_id, sandbox_path, all, list, account, dest_dir, max_files }) => {
+    try {
+      const r = await downloadChatgptFile({ thread, file_id: file_id || null, sandbox_path: sandbox_path || null, all: Boolean(all), list: Boolean(list), account: account || null, dest_dir: dest_dir || null, max_files: max_files ?? 20 });
+      return { content: [{ type: 'text', text: formatFileDownload(r, Boolean(list)) }] };
+    } catch (err) { return { isError: true, content: [{ type: 'text', text: `download_chatgpt_file failed: ${err.message}` }] }; }
+  });
+
   mcp.tool('list_chatgpt_chats', 'List Brian\'s most recent ChatGPT chats live from ChatGPT (newest first): id, title, last updated, and project. Includes chats filed inside Projects unless include_projects is false. Optional query filters by title; optional account (email) picks which signed-in account to list. Use the id with read_chatgpt_chat to read a chat or ask_chatgpt to continue it. For older chats or searching message text, use search_archived_chats.', {
     query: z.string().optional(),
     limit: z.number().int().min(1).max(100).optional(),
@@ -2062,4 +2152,4 @@ if (isMain) {
   });
 }
 
-export { readChatgptChat, listRecentChats, listConnections, threadIdFromInput, formatChatTranscript, app, server, archive, sync, askChatgpt, waitForBulkComplete, setAgentTabOpener, matchChatsByTitle, runOpenCommand, promptDispatchTimeoutMs, BRIDGE_OBSERVATIONS_PATH, REQUEST_TIMING_PATH, DOM_ACTIVITY_PATH, agentPacer, getPacerEntry, dispatchToExtension, broadcastReloadTab };
+export { readChatgptChat, downloadChatgptFile, formatFileDownload, listRecentChats, listConnections, threadIdFromInput, formatChatTranscript, app, server, archive, sync, askChatgpt, waitForBulkComplete, setAgentTabOpener, matchChatsByTitle, runOpenCommand, promptDispatchTimeoutMs, BRIDGE_OBSERVATIONS_PATH, REQUEST_TIMING_PATH, DOM_ACTIVITY_PATH, agentPacer, getPacerEntry, dispatchToExtension, broadcastReloadTab };
