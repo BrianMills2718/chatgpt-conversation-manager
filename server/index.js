@@ -685,7 +685,28 @@ async function waitForTargetTab(tab, account, waitMs) {
   while (!targetTabReady(tab, account) && monoNow() < deadline) await sleep(100);
 }
 
+// Brian, 2026-12-03: agents must never have to connect the bridge by hand. With no tab connected,
+// open the agent tab (one attempt at a time, shared by every caller) and wait for it to connect.
+let autoConnectInFlight = null;
+let autoConnectFailedAt = 0;
+function hasOpenExtensionSocket() {
+  return [...extensionSockets].some((ws) => ws.readyState === ws.OPEN);
+}
+async function ensureExtensionConnected(waitMs = 45000) {
+  if (hasOpenExtensionSocket()) return;
+  if (!autoConnectInFlight && monoNow() - autoConnectFailedAt < 60000) return; // failed a moment ago: do not stall every call
+  if (!autoConnectInFlight) {
+    autoConnectInFlight = (async () => {
+      try { await pickIdleTab({ openWaitMs: waitMs }); }
+      catch { autoConnectFailedAt = monoNow(); /* the caller's own "No browser extension is connected" refusal reports it */ }
+    })().finally(() => { autoConnectInFlight = null; });
+  }
+  // The race stops a call made from inside the opening itself from waiting on its own promise.
+  await Promise.race([autoConnectInFlight, sleep(waitMs + 2000)]);
+}
+
 async function dispatchToExtension(command, timeoutMs = COMMAND_TIMEOUT_MS, opts = {}) {
+  if (!opts.noAutoConnect) await ensureExtensionConnected();
   if (opts.tab) await waitForTargetTab(opts.tab, opts.account, Math.min(TAB_RECONNECT_WAIT_MS, timeoutMs));
   const tracked = BACKEND_TOUCHING_ACTIONS.has(command.action);
   const alwaysReal = ALWAYS_REAL_ACTIONS.has(command.action);
@@ -860,6 +881,7 @@ const IMAGE_DIR = path.join(ARCHIVE_DIR, 'images');
 async function readChatgptChat({ thread, account = null, include_images = true, max_images = 40 }) {
   const threadId = threadIdFromInput(thread);
   const command = { action: 'read_conversation', thread_id: threadId, include_images, max_images };
+  await ensureExtensionConnected();
   const targets = account ? [{ key: account, account }] : oneSocketPerAccount().map((t) => ({ key: t.key, tab: t.tab }));
   if (!targets.length) throw new Error('No browser extension is connected to the broker.');
   const errors = [];
